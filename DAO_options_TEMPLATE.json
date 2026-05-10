@@ -1,0 +1,247 @@
+{
+  "_comment": "TEMPLATE voor DAO configuratie met Zendure NOM controller",
+  "_comment2": "PAS DIT AAN: vervang alle placeholders ( tussen < > ) met je eigen waarden",
+  "_comment3": "Gebruik !secret voor API keys - sla deze op in je secrets.yaml",
+  
+  "config_version": 0,
+  "homeassistant": {
+    "ip_address": "supervisor",
+    "protocol_api": "http"
+  },
+  "database_ha": {
+    "engine": "sqlite",
+    "db_path": "/homeassistant",
+    "database": "home-assistant_v2.db"
+  },
+  "database_da": {
+    "engine": "sqlite",
+    "db_path": "../data",
+    "database": "day_ahead.db"
+  },
+  "meteoserver_key": "!secret meteoserver-key",
+  "meteoserver_model": "harmonie",
+  "meteoserver_attemps": 2,
+  "prices": {
+    "source_day_ahead": "nordpool",
+    "energy_taxes_consumption": {
+      "2022-01-01": 0.06729,
+      "2023-01-01": 0.12599,
+      "2024-01-01": 0.1088,
+      "2025-01-01": 0.10154
+    },
+    "energy_taxes_production": {
+      "2022-01-01": 0.06729,
+      "2023-01-01": 0.12599,
+      "2024-01-01": 0.1088,
+      "2025-01-01": 0.10154
+    },
+    "cost_supplier_consumption": {
+      "2022-01-01": 0.002,
+      "2023-03-01": 0.018,
+      "2024-04-01": 0.0175,
+      "2024-08-01": 0.020496
+    },
+    "cost_supplier_production": {
+      "2022-01-01": 0.002,
+      "2023-03-01": 0.018,
+      "2024-04-01": 0.0175,
+      "2024-08-01": 0.020496,
+      "2026-01-01": 0.0
+    },
+    "vat_consumption": {
+      "2022-01-01": 21.0,
+      "2022-07-01": 9.0,
+      "2023-01-01": 21.0
+    },
+    "vat_production": {
+      "2022-01-01": 21.0,
+      "2022-07-01": 9.0,
+      "2023-01-01": 21.0
+    },
+    "last_invoice": "2025-09-01",
+    "tax_refund": true,
+    "regular high": 0.5,
+    "regular low": 0.4,
+    "switch to low": 23
+  },
+  "logging_level": "info",
+  "use_calc_baseload": false,
+  "baseload_calc_periode": 56,
+  "baseload": [
+    0.14, 0.38, 0.26, 0.42, 0.15, 0.12, 0.13, 0.15,
+    0.23, 0.26, 0.31, 0.32, 0.31, 0.23, 0.26, 0.21,
+    0.21, 0.54, 0.26, 0.26, 0.22, 0.19, 0.18, 0.16
+  ],
+  "graphical_backend": "",
+  "graphics": {
+    "style": "Solarize_Light2",
+    "battery_balance": true,
+    "prices_consumption": true,
+    "prices_production": false,
+    "prices_spot": true,
+    "average_consumption": true,
+    "show": "true"
+  },
+  "interval": "15min",
+  "strategy": "minimize cost",
+  "max_gap": 0.005,
+  "notifications": {
+    "opstarten": false,
+    "berekening": false
+  },
+  "grid": {
+    "max_power": 17.0
+  },
+  "history": {
+    "save_days": 7
+  },
+  "dashboard": {
+    "port": 5000
+  },
+  "battery": [
+    {
+      "name": "<BATTERIJ NAAM - bijv. Zendure SolarFlow>",
+      "entity actual level": "sensor.<jouw_batterij_soc>",
+      "capacity": 24.48,
+      "upper limit": 100,
+      "lower limit": 10,
+      "optimal lower level": 15,
+      "entity min soc end opt": "input_number.dao_min_soc_einde_opt",
+      "entity max soc end opt": "input_number.dao_max_soc_einde_opt",
+      "_comment_stages": "Pas power limits aan naar jouw batterij (3000W = Zendure via Gielz)",
+      "charge stages": [
+        { "power": 0,    "efficiency": 1.00 },
+        { "power": 500,  "efficiency": 0.88 },
+        { "power": 2400, "efficiency": 0.93 },
+        { "power": 3000, "efficiency": 0.92 }
+      ],
+      "discharge stages": [
+        { "power": 0,    "efficiency": 1.00 },
+        { "power": 500,  "efficiency": 0.88 },
+        { "power": 2400, "efficiency": 0.93 },
+        { "power": 3000, "efficiency": 0.92 }
+      ],
+      "reduced hours": {},
+      "minimum power": 50,
+      "dc_to_bat efficiency": 0.97,
+      "bat_to_dc efficiency": 0.97,
+      "cycle cost": 0.015,
+      "entity set power feedin":   "input_number.dao_set_power_feedin",
+      "entity set operating mode": "input_select.dao_set_operation_mode",
+      "entity stop inverter":      "input_datetime.dao_stop_inverter",
+      "entity balance switch":     "input_boolean.dao_balance_switch",
+      "entity from battery":       "input_number.dao_from_battery",
+      "entity from ac":            "input_number.dao_from_ac",
+      "entity calculated soc":     "input_number.dao_calculated_soc"
+    }
+  ],
+  "solar": [
+    {
+      "name": "<PV_INSTALLATIE_NAAM - niet wijzigen na eerste ML training!>",
+      "_comment_source": "Gebruik een sensor met jaren LTS historie voor ML training",
+      "_comment_pv_switch": "Deze boolean wordt gesynchroniseerd met curtailment sensor",
+      "entity pv switch": "input_boolean.dao_pv_solaredge_active",
+      "ml_prediction": "true",
+      "entities sensors": "sensor.<jouw_solar_lifetime_energy>",
+      "strings": [
+        { 
+          "tilt": 15, 
+          "orientation": 39, 
+          "capacity": 4.80, 
+          "yield": 0.0090, 
+          "_comment": "S1: PAS AAN - tilt (0-90°), orientatie (-180 tot +180, 0=Zuid), kWp, yield factor" 
+        },
+        { 
+          "tilt": 90, 
+          "orientation": 23, 
+          "capacity": 0.86, 
+          "yield": 0.0065, 
+          "_comment": "S2: PAS AAN" 
+        },
+        { 
+          "tilt": 37, 
+          "orientation": 23, 
+          "capacity": 3.00, 
+          "yield": 0.0100, 
+          "_comment": "S3: PAS AAN" 
+        },
+        { 
+          "tilt": 32, 
+          "orientation": -63, 
+          "capacity": 1.66, 
+          "yield": 0.0085, 
+          "_comment": "S4: PAS AAN" 
+        },
+        { 
+          "tilt": 32, 
+          "orientation": 108, 
+          "capacity": 2.05, 
+          "yield": 0.0085, 
+          "_comment": "S5: PAS AAN" 
+        }
+      ]
+    }
+  ],
+  "electric_vehicle": [],
+  "machines": [],
+  "boiler": {
+    "boiler_present": false,
+    "_comment_boiler": "Pas aan of verwijder als je geen boiler/heatpump hebt"
+  },
+  "heating": {
+    "heater_present": false,
+    "_comment_heating": "Pas aan of verwijder als je geen warmtepomp hebt"
+  },
+  "tibber": {
+    "api_token": "!secret tibber_api_token",
+    "api_url": "https://api.tibber.com/v1-beta/gql"
+  },
+  "xgboost": {
+    "tune_hyperparameters": true
+  },
+  "report": {
+    "entities_grid_consumption": [
+      "sensor.<jouw_p1_meter_consumption>"
+    ],
+    "entities_grid_production": [
+      "sensor.<jouw_p1_meter_production>"
+    ],
+    "entities_solar_production_ac": [
+      "sensor.<jouw_solar_ac_production>"
+    ],
+    "entities_solar_production_dc": [],
+    "entities_ev_consumption": [
+      "sensor.<jouw_ev_laadpaal_energy>"
+    ],
+    "entities_wp_consumption": [],
+    "entities_boiler_consumption": [],
+    "entities_battery_consumption": [
+      "sensor.<jouw_batterij_import>"
+    ],
+    "entities_battery_production": [
+      "sensor.<jouw_batterij_export>"
+    ],
+    "entities_machine_consumption": []
+  },
+  "scheduler": {
+    "active": true,
+    "schedule": [
+      { "time": "0235", "action": "calc_baseloads" },
+      { "time": "0300", "action": "train_ml_predictions" },
+      { "time": "0435", "action": "get_meteo_data" },
+      { "time": "1035", "action": "get_meteo_data" },
+      { "time": "1635", "action": "get_meteo_data" },
+      { "time": "2235", "action": "get_meteo_data" },
+      { "time": "1335", "action": "get_day_ahead_prices" },
+      { "time": "1415", "action": "get_day_ahead_prices" },
+      { "time": "1515", "action": "get_day_ahead_prices" },
+      { "time": "1615", "action": "get_day_ahead_prices" },
+      { "time": "1715", "action": "get_day_ahead_prices" },
+      { "time": "xx00", "action": "calc_optimum" },
+      { "time": "xx15", "action": "calc_optimum" },
+      { "time": "xx30", "action": "calc_optimum" },
+      { "time": "xx45", "action": "calc_optimum" },
+      { "time": "2359", "action": "clean_data" }
+    ]
+  }
+}

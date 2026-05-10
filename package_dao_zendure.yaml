@@ -1,0 +1,832 @@
+# /config/packages/dao_zendure.yaml
+# Anonieme versie voor publicatie - home-assistant-dao-zendure-nom-controller
+# Vereist in configuration.yaml:
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# Dit pakket voegt Nul Op Meter (NoM) functionaliteit toe aan DAO voor AC-gekoppelde batterijsystemen
+# zoals Zendure SolarFlow, die geen ingebouwde zero-export logica hebben.
+#
+# Belangrijk: Pas deze entity namen aan naar je eigen situatie:
+#   - sensor.ev_charger_opladermodus (vervang door jouw EV laadpaal sensor)
+#   - sensor.homewizard_p1_power (vervang door jouw P1 meter)
+#   - input_number.zendure_manual_power (vervang door jouw batterij aansturing)
+#
+# Architectuur: KC27 dubbele-helper pattern + bang-bang NoM controller (Fase 2)
+# Origineel ontwikkeld mei 2026 met hulp van Claude Code AI assistant
+
+# NB: ranges op ±3000 W (= huidige Gielz Max Charge/Discharge).
+# Verhoog naar ±7200 wanneer hubs hard-wired op geschikte groep + Gielz-setting ook op 7200.
+input_number:
+  dao_set_power_feedin:
+    name: DAO Set Power Feedin
+    min: -3000
+    max: 3000
+    step: 1
+    initial: 0
+    unit_of_measurement: W
+    icon: mdi:transmission-tower
+
+  dao_from_battery:
+    name: DAO From Battery (diagnostiek)
+    min: -3000
+    max: 3000
+    step: 1
+    initial: 0
+    unit_of_measurement: W
+    icon: mdi:battery-arrow-up
+
+  dao_from_ac:
+    name: DAO From AC (diagnostiek)
+    min: -3000
+    max: 3000
+    step: 1
+    initial: 0
+    unit_of_measurement: W
+    icon: mdi:transmission-tower-import
+
+  dao_calculated_soc:
+    name: DAO Calculated SoC einde uur
+    min: 0
+    max: 100
+    step: 0.1
+    initial: 50
+    unit_of_measurement: "%"
+    icon: mdi:battery-charging
+
+  dao_min_soc_einde_opt:
+    name: DAO Min SoC einde optimalisatie
+    min: 0
+    max: 100
+    step: 1
+    initial: 15
+    unit_of_measurement: "%"
+    icon: mdi:battery-low
+
+  dao_max_soc_einde_opt:
+    name: DAO Max SoC einde optimalisatie
+    min: 0
+    max: 100
+    step: 1
+    initial: 100
+    unit_of_measurement: "%"
+    icon: mdi:battery-high
+
+  # PV-curtailment: SolarEdge-app zet panelen uit bij all-in prijs < drempel.
+  # DAO weet dit niet native; deze drempel stuurt monitoring-sensors aan.
+  dao_curtail_price_threshold:
+    name: DAO PV curtailment prijs-drempel (all-in)
+    min: -0.10
+    max: 0.05
+    step: 0.01
+    initial: 0.00
+    unit_of_measurement: "€/kWh"
+    icon: mdi:solar-power-variant-outline
+
+  # === Bang-bang NoM controller helpers ===
+  # Architectuur: dao_set_power_feedin → [pass-through OF bang-bang] → dao_zendure_target_power
+  #                                                       ↓
+  #                                              dao_to_gielz_power_feedin
+  #                                                       ↓
+  #                                              input_number.zendure_manual_power
+  dao_zendure_target_power:
+    name: DAO Zendure Target Power (actuator)
+    min: -3000
+    max: 3000
+    step: 1
+    initial: 0
+    unit_of_measurement: W
+    icon: mdi:battery-arrow-up-outline
+
+  dao_nom_import_threshold:
+    name: DAO NoM Import Threshold
+    min: 0
+    max: 500
+    step: 10
+    initial: 80
+    unit_of_measurement: W
+    icon: mdi:transmission-tower-import
+
+  dao_nom_export_threshold:
+    name: DAO NoM Export Threshold
+    min: 0
+    max: 1000
+    step: 10
+    initial: 200
+    unit_of_measurement: W
+    icon: mdi:transmission-tower-export
+
+  dao_nom_bias:
+    name: DAO NoM Bias
+    min: -100
+    max: 100
+    step: 1
+    initial: 7
+    unit_of_measurement: W
+    icon: mdi:tune-vertical
+
+  dao_nom_timer_seconds:
+    name: DAO NoM Mode-Switch Timer
+    min: 5
+    max: 60
+    step: 1
+    initial: 10
+    unit_of_measurement: s
+    icon: mdi:timer-outline
+
+input_select:
+  dao_set_operation_mode:
+    name: DAO Operation Mode
+    options:
+      - Aan
+      - Uit
+    initial: Uit
+    icon: mdi:power
+
+  # Tracker voor bang-bang NoM huidige richting.
+  # Wordt aangepast bij timer-finished events. "idle" = startwaarde / fallback.
+  dao_nom_active_mode:
+    name: DAO NoM Active Mode
+    options:
+      - charge
+      - discharge
+      - idle
+    initial: idle
+    icon: mdi:swap-vertical
+
+input_datetime:
+  dao_stop_inverter:
+    name: DAO Stop Inverter (gepland)
+    has_date: true
+    has_time: true
+    icon: mdi:timer-off
+
+input_boolean:
+  dao_balance_switch:
+    name: DAO Balance Switch (nul op de meter)
+    icon: mdi:scale-balance
+
+  # DAO gebruikt dit veld ("entity pv switch" in DAO_options.json solar-sectie)
+  # om pv_forecast = 0 te rekenen bij negatieve terugleververgoeding.
+  # Automation dao_sync_pv_switch houdt dit synchroon met sensor.dao_pv_curtailment_active.
+  dao_pv_solaredge_active:
+    name: DAO PV SolarEdge Actief
+    icon: mdi:solar-power
+    initial: true
+
+# Hysterese-timers voor mode-switch (bang-bang NoM controller).
+# Voorkomen oscillatie tussen charge/discharge bij kortdurende P1-pieken (Quooker etc).
+# Duration wordt dynamisch gezet via timer.start service met input_number-waarde.
+timer:
+  dao_nom_export_arm:
+    name: DAO NoM Export Arm Timer (→ charge bij timeout)
+    icon: mdi:timer-export-outline
+    duration: "00:00:10"
+    restore: false
+
+  dao_nom_import_arm:
+    name: DAO NoM Import Arm Timer (→ discharge bij timeout)
+    icon: mdi:timer-import-outline
+    duration: "00:00:10"
+    restore: false
+
+# Template sensors voor monitoring van DAO + Zendure koppeling
+template:
+  - sensor:
+      # Alias sensor: vertaalt sensor.solaredge_lifetime_energy (Wh) naar
+      # sensor.solaredge_woning_ac_energy_kwh (kWh) zoals DAO verwacht.
+      # Voorkomt KeyError 'utc' in solar_predictor bij ML-training.
+      - name: "SolarEdge Woning AC Energy kWh"
+        unique_id: solaredge_woning_ac_energy_kwh
+        unit_of_measurement: kWh
+        device_class: energy
+        state_class: total_increasing
+        state: >-
+          {% set wh = states('sensor.solaredge_lifetime_energy') | float(-1) %}
+          {% if wh < 0 %}
+            unknown
+          {% else %}
+            {{ (wh / 1000) | round(3) }}
+          {% endif %}
+        icon: mdi:solar-power
+
+      - name: "DAO Gielz Sync Delta"
+        unique_id: dao_gielz_sync_delta
+        unit_of_measurement: W
+        state: >-
+          {% set dao = states('input_number.dao_set_power_feedin') | float(0) %}
+          {% set gielz = states('input_number.zendure_manual_power') | float(0) %}
+          {# Gelijke polariteit: beide pos=laden / neg=ontladen. Delta = 0 als sync OK. #}
+          {{ (gielz - dao) | round(0) }}
+        icon: mdi:sync-alert
+
+      - name: "DAO Last Update Age"
+        unique_id: dao_last_update_age
+        unit_of_measurement: min
+        state: >-
+          {# last_reported tickt bij elke set_value, ook als waarde gelijk blijft.
+             Fallback naar last_updated voor HA < 2024.2. #}
+          {% set e = states.input_number.dao_set_power_feedin %}
+          {% set t = e.last_reported if e.last_reported is defined else e.last_updated %}
+          {% if t %}
+            {{ ((now() - t).total_seconds() / 60) | round(1) }}
+          {% else %}
+            unknown
+          {% endif %}
+        icon: mdi:clock-alert
+
+      # ---- PV curtailment monitoring ----
+      # Bron: ENTSO-e integratie 'Dynamische prijzen'. All-in consumer-prijs
+      # incl. energiebelasting, aanvullende kosten en 21% btw.
+      - name: "DAO PV Curtailment Active"
+        unique_id: dao_pv_curtailment_active
+        state: >-
+          {% set p = states('sensor.dynamische_prijzen_current_electricity_market_price') | float(1) %}
+          {% set t = states('input_number.dao_curtail_price_threshold') | float(0) %}
+          {{ 'on' if p < t else 'off' }}
+        icon: mdi:solar-power-variant-outline
+
+      - name: "DAO PV Curtailment Current Price"
+        unique_id: dao_pv_curtailment_current_price
+        unit_of_measurement: "€/kWh"
+        state: >-
+          {{ states('sensor.dynamische_prijzen_current_electricity_market_price') | float(0) | round(4) }}
+        icon: mdi:currency-eur
+
+      - name: "DAO PV Curtailment Hours Next 24h"
+        unique_id: dao_pv_curtailment_hours_next_24h
+        unit_of_measurement: "h"
+        state: >-
+          {% set t = states('input_number.dao_curtail_price_threshold') | float(0) %}
+          {% set today = state_attr('sensor.dynamische_prijzen_average_electricity_price','prices_today') or [] %}
+          {% set tmrw  = state_attr('sensor.dynamische_prijzen_average_electricity_price','prices_tomorrow') or [] %}
+          {% set all = today + tmrw %}
+          {# ENTSO-e entries zijn dicts met 'time' en 'price' velden. #}
+          {% set ns = namespace(n=0) %}
+          {% for item in all %}
+            {% if (item.price | float(99)) < t %}{% set ns.n = ns.n + 1 %}{% endif %}
+          {% endfor %}
+          {{ ns.n }}
+        icon: mdi:weather-sunny-off
+
+      - name: "DAO PV Curtailment Next Start"
+        unique_id: dao_pv_curtailment_next_start
+        device_class: timestamp
+        state: >-
+          {% set t = states('input_number.dao_curtail_price_threshold') | float(0) %}
+          {% set today = state_attr('sensor.dynamische_prijzen_average_electricity_price','prices_today') or [] %}
+          {% set tmrw  = state_attr('sensor.dynamische_prijzen_average_electricity_price','prices_tomorrow') or [] %}
+          {% set all = today + tmrw %}
+          {% set ns = namespace(found=none) %}
+          {% for item in all if ns.found is none %}
+            {% if (item.price | float(99)) < t and (as_timestamp(item.time)|int(0)) > as_timestamp(now())|int(0) %}
+              {% set ns.found = item.time %}
+            {% endif %}
+          {% endfor %}
+          {{ ns.found if ns.found else '' }}
+        icon: mdi:clock-start
+
+      - name: "Zendure SoC last known"
+        unique_id: zendure_soc_last_known
+        unit_of_measurement: "%"
+        device_class: battery
+        state: >-
+          {% set raw = states('sensor.zendure_total_state_of_charge') %}
+          {% if raw not in ['unavailable', 'unknown', 'none', None] %}
+            {{ raw }}
+          {% else %}
+            {{ states('sensor.zendure_soc_last_known') | default(50) }}
+          {% endif %}
+
+# Automations
+automation:
+  - id: dao_to_gielz_power_feedin
+    alias: "DAO -> Gielz Zendure: power feedin"
+    description: >-
+      Leest dao_zendure_target_power (actuator) en schrijft naar zendure_manual_power.
+      GELIJKE polariteit: positief = laden, negatief = ontladen.
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: input_number.dao_zendure_target_power
+      - platform: state
+        entity_id: input_select.dao_set_operation_mode
+        to: Aan
+      - platform: time_pattern
+        minutes: "/5"
+    condition:
+      - condition: state
+        entity_id: input_select.dao_set_operation_mode
+        state: Aan
+    action:
+      - variables:
+          dao_value: "{{ states('input_number.dao_zendure_target_power') | float(0) }}"
+          gielz_value: "{{ dao_value | round(0) }}"
+      - service: input_number.set_value
+        target:
+          entity_id: input_number.zendure_manual_power
+        data:
+          value: "{{ gielz_value }}"
+      - service: logbook.log
+        data:
+          name: "DAO->Gielz"
+          message: "DAO {{ dao_value }} W -> Gielz {{ gielz_value }} W"
+          entity_id: input_number.zendure_manual_power
+
+  - id: dao_to_gielz_operation_mode
+    alias: "DAO -> Gielz Zendure: operation mode"
+    description: "DAO Aan -> Gielz Manual, DAO Uit -> Gielz Standby. Guard: EV-laden."
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: input_select.dao_set_operation_mode
+    condition:
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: sensor.ev_charger_opladermodus  # <-- PAS AAN: jouw EV sensor
+            state: connected_charging
+    action:
+      - choose:
+          - conditions:
+              - condition: state
+                entity_id: input_select.dao_set_operation_mode
+                state: Aan
+            sequence:
+              - service: input_select.select_option
+                target:
+                  entity_id: input_select.zendure_operation_mode
+                data:
+                  option: Manual
+              - delay: "00:00:03"
+              - service: input_number.set_value
+                target:
+                  entity_id: input_number.zendure_manual_power
+                data:
+                  value: "{{ states('input_number.dao_set_power_feedin') | float(0) | round(0) }}"
+          - conditions:
+              - condition: state
+                entity_id: input_select.dao_set_operation_mode
+                state: Uit
+            sequence:
+              - service: input_number.set_value
+                target:
+                  entity_id: input_number.zendure_manual_power
+                data:
+                  value: 0
+              - service: input_select.select_option
+                target:
+                  entity_id: input_select.zendure_operation_mode
+                data:
+                  option: Standby
+
+  - id: dao_stop_inverter_at_time
+    alias: "DAO -> Gielz Zendure: stop inverter timer"
+    mode: single
+    trigger:
+      - platform: template
+        value_template: >-
+          {{ states('input_datetime.dao_stop_inverter') ==
+             now().strftime('%Y-%m-%d %H:%M:00') }}
+    action:
+      - service: input_select.select_option
+        target:
+          entity_id: input_select.zendure_operation_mode
+        data:
+          option: Standby
+      - service: input_select.select_option
+        target:
+          entity_id: input_select.dao_set_operation_mode
+        data:
+          option: Uit
+
+  - id: dao_watchdog_addon_restart
+    alias: "DAO Watchdog: addon restart bij scheduler freeze"
+    description: >-
+      Herstart DAO addon na 20 min stilte, VOORDAT hardware-fallback triggert.
+    mode: single
+    trigger:
+      - platform: template
+        value_template: >-
+          {{ (states('sensor.dao_last_update_age') | float(0)) > 20 }}
+        for:
+          minutes: 1
+    condition:
+      - condition: template
+        value_template: >-
+          {{ (as_timestamp(now()) - as_timestamp(states.automation.dao_watchdog_addon_restart.attributes.last_triggered | default(0))) > 3600 }}
+    action:
+      - service: persistent_notification.create
+        data:
+          title: "DAO Watchdog: addon restart"
+          message: >-
+            DAO scheduler lijkt bevroren ({{ states('sensor.dao_last_update_age') }} min
+            zonder setpoint-update). Addon wordt herstart.
+          notification_id: dao_addon_restart
+      - service: hassio.addon_restart
+        data:
+          addon: 94e386ba_day_ahead_opt
+      - delay:
+          minutes: 18
+      - service: persistent_notification.create
+        data:
+          title: "DAO Watchdog: restart resultaat"
+          message: >-
+            Na restart + 18 min: last_update_age = {{ states('sensor.dao_last_update_age') }} min.
+            {% if (states('sensor.dao_last_update_age') | float(0)) < 16 %}
+            Scheduler hersteld - eerste calc_optimum-tick gezien.
+            {% else %}
+            Geen scheduler-tick na 18 min - check addon-logs handmatig.
+            {% endif %}
+          notification_id: dao_addon_restart_result
+
+  - id: dao_watchdog_fallback
+    alias: "DAO Watchdog: fallback naar Standby"
+    description: >-
+      Als DAO 30+ minuten geen setpoint schrijft, Zendure naar Standby.
+    mode: single
+    trigger:
+      - platform: template
+        value_template: >-
+          {{ (states('sensor.dao_last_update_age') | float(0)) > 30 }}
+        for:
+          minutes: 1
+    condition:
+      - condition: state
+        entity_id: input_select.zendure_operation_mode
+        state: Manual
+    action:
+      - service: input_number.set_value
+        target:
+          entity_id: input_number.zendure_manual_power
+        data:
+          value: 0
+      - service: input_select.select_option
+        target:
+          entity_id: input_select.zendure_operation_mode
+        data:
+          option: Standby
+      - service: persistent_notification.create
+        data:
+          title: "DAO Watchdog geactiveerd"
+          message: >-
+            DAO heeft 30+ minuten geen setpoint meer geschreven
+            (laatste update {{ states('sensor.dao_last_update_age') }} min geleden).
+            Zendure is op Standby gezet als veiligheidsmaatregel.
+          notification_id: dao_watchdog
+
+  - id: dao_sync_pv_switch
+    alias: "DAO: sync PV switch met curtailment sensor"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: sensor.dao_pv_curtailment_active
+    action:
+      - choose:
+          - conditions:
+              - condition: state
+                entity_id: sensor.dao_pv_curtailment_active
+                state: "on"
+            sequence:
+              - service: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.dao_pv_solaredge_active
+          - conditions:
+              - condition: state
+                entity_id: sensor.dao_pv_curtailment_active
+                state: "off"
+            sequence:
+              - service: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.dao_pv_solaredge_active
+
+  # === Pass-through DAO setpoint naar target_power ===
+  - id: dao_pass_through_setpoint
+    alias: "Pass-through DAO setpoint naar target_power"
+    description: >-
+      KC27 dubbele-helper pattern: DAO -> dao_set_power_feedin (helper 1).
+      Buiten balance-uren doorzetten naar dao_zendure_target_power (helper 2).
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: input_number.dao_set_power_feedin
+      - platform: time_pattern
+        minutes: "/5"
+    condition:
+      - condition: state
+        entity_id: input_boolean.dao_balance_switch
+        state: "off"
+      - condition: state
+        entity_id: input_select.dao_set_operation_mode
+        state: Aan
+    action:
+      - variables:
+          dao_value: "{{ states('input_number.dao_set_power_feedin') | float(0) | round(0) | int }}"
+      - service: input_number.set_value
+        target:
+          entity_id: input_number.dao_zendure_target_power
+        data:
+          value: "{{ dao_value }}"
+
+  # === Bang-bang NoM controller ===
+  - id: dao_nom_bang_bang
+    alias: "Bang-bang NoM controller"
+    description: >-
+      Elke 6s tijdens balance: bereken grid, evalueer thresholds, schrijf target.
+      Power-niveau volgt grid_power continu binnen huidige mode.
+      Mode-switch alleen via timers (anti-flapping).
+      Polariteit: positief = laden, negatief = ontladen.
+    mode: single
+    max_exceeded: silent
+    trigger:
+      - platform: time_pattern
+        seconds: "/6"
+    condition:
+      - condition: state
+        entity_id: input_boolean.dao_balance_switch
+        state: "on"
+      - condition: state
+        entity_id: input_select.dao_set_operation_mode
+        state: Aan
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: sensor.ev_charger_opladermodus  # <-- PAS AAN: jouw EV sensor
+            state: connected_charging
+      - condition: template
+        value_template: >-
+          {{ states('sensor.homewizard_p1_power') not in ['unknown', 'unavailable', 'none'] }}
+    action:
+      - variables:
+          # P1: + = afname net (import), - = teruglevering (export)
+          p1: "{{ states('sensor.homewizard_p1_power') | float(0) }}"
+          bias: "{{ states('input_number.dao_nom_bias') | float(7) }}"
+          grid: "{{ p1 - bias }}"
+          import_thr: "{{ states('input_number.dao_nom_import_threshold') | float(80) }}"
+          export_thr: "{{ states('input_number.dao_nom_export_threshold') | float(200) }}"
+          timer_sec: "{{ states('input_number.dao_nom_timer_seconds') | float(10) | int }}"
+          mode: "{{ states('input_select.dao_nom_active_mode') }}"
+          soc: >-
+            {{ states('sensor.zendure_total_state_of_charge')
+               | default(states('sensor.zendure_soc_last_known'), true)
+               | float(50) }}
+          # SoC-aware power limits (aangepast aan 3000W max):
+          max_charge: >-
+            {% if soc < 88 %}3000
+            {% elif soc < 93 %}2000
+            {% elif soc < 95 %}800
+            {% elif soc < 98 %}300
+            {% elif soc < 99 %}150
+            {% else %}60
+            {% endif %}
+          max_discharge: >-
+            {% if soc > 30 %}3000
+            {% elif soc > 20 %}2000
+            {% elif soc > 15 %}1500
+            {% else %}300
+            {% endif %}
+          target_raw: >-
+            {% if mode == 'charge' %}
+              {{ [ [ (-grid) | int, max_charge | int ] | min, 0 ] | max }}
+            {% elif mode == 'discharge' %}
+              {{ -1 * ( [ [ grid | int, max_discharge | int ] | min, 0 ] | max ) }}
+            {% else %}
+              0
+            {% endif %}
+          target: >-
+            {% set t = target_raw | int(0) %}
+            {% if t > 3000 %}3000
+            {% elif t < -3000 %}-3000
+            {% else %}{{ t }}{% endif %}
+
+      # 1) Schrijf target_power binnen huidige modus.
+      - service: input_number.set_value
+        target:
+          entity_id: input_number.dao_zendure_target_power
+        data:
+          value: "{{ target }}"
+
+      # 2) Hysterese-timers: mode-switch alleen na aanhoudende drempel-overschrijding.
+      - choose:
+          # Te veel import gedurende >timer_sec → arm voor switch naar discharge.
+          - conditions:
+              - condition: template
+                value_template: "{{ grid > import_thr }}"
+            sequence:
+              - if:
+                  - condition: state
+                    entity_id: timer.dao_nom_import_arm
+                    state: idle
+                then:
+                  - service: timer.start
+                    target:
+                      entity_id: timer.dao_nom_import_arm
+                    data:
+                      duration: "{{ '00:00:%02d' | format(timer_sec) }}"
+
+          # Te veel export → arm voor switch naar charge.
+          - conditions:
+              - condition: template
+                value_template: "{{ grid < (export_thr * -1) }}"
+            sequence:
+              - if:
+                  - condition: state
+                    entity_id: timer.dao_nom_export_arm
+                    state: idle
+                then:
+                  - service: timer.start
+                    target:
+                      entity_id: timer.dao_nom_export_arm
+                    data:
+                      duration: "{{ '00:00:%02d' | format(timer_sec) }}"
+
+        # In dode zone: cancel beide timers.
+        default:
+          - service: timer.cancel
+            target:
+              entity_id:
+                - timer.dao_nom_import_arm
+                - timer.dao_nom_export_arm
+
+  - id: dao_nom_import_arm_done
+    alias: "NoM: import-timer afgelopen → switch naar discharge"
+    description: >-
+      Aanhoudende import boven threshold → wissel naar discharge mode.
+    mode: single
+    trigger:
+      - platform: event
+        event_type: timer.finished
+        event_data:
+          entity_id: timer.dao_nom_import_arm
+    condition:
+      - condition: state
+        entity_id: input_boolean.dao_balance_switch
+        state: "on"
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: input_select.dao_nom_active_mode
+            state: discharge
+    action:
+      - service: input_select.select_option
+        target:
+          entity_id: input_select.dao_nom_active_mode
+        data:
+          option: discharge
+      - service: logbook.log
+        data:
+          name: "DAO NoM"
+          message: >-
+            Mode-switch: discharge (P1 boven import-threshold gedurende
+            {{ states('input_number.dao_nom_timer_seconds') }}s).
+          entity_id: input_select.dao_nom_active_mode
+
+  - id: dao_nom_export_arm_done
+    alias: "NoM: export-timer afgelopen → switch naar charge"
+    description: >-
+      Aanhoudende export boven threshold → wissel naar charge mode.
+    mode: single
+    trigger:
+      - platform: event
+        event_type: timer.finished
+        event_data:
+          entity_id: timer.dao_nom_export_arm
+    condition:
+      - condition: state
+        entity_id: input_boolean.dao_balance_switch
+        state: "on"
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: input_select.dao_nom_active_mode
+            state: charge
+    action:
+      - service: input_select.select_option
+        target:
+          entity_id: input_select.dao_nom_active_mode
+        data:
+          option: charge
+      - service: logbook.log
+        data:
+          name: "DAO NoM"
+          message: >-
+            Mode-switch: charge (P1 onder export-threshold gedurende
+            {{ states('input_number.dao_nom_timer_seconds') }}s).
+          entity_id: input_select.dao_nom_active_mode
+
+  - id: dao_nom_balance_switch_init
+    alias: "NoM: init mode bij balance switch on/off"
+    description: >-
+      Bij balance_switch=on: bepaal startmode op basis van huidige P1.
+      Bij balance_switch=off: reset mode naar idle, cancel timers, target=0.
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: input_boolean.dao_balance_switch
+    action:
+      - choose:
+          - conditions:
+              - condition: state
+                entity_id: input_boolean.dao_balance_switch
+                state: "on"
+            sequence:
+              - variables:
+                  p1: "{{ states('sensor.homewizard_p1_power') | float(0) }}"
+                  bias: "{{ states('input_number.dao_nom_bias') | float(7) }}"
+                  grid: "{{ p1 - bias }}"
+                  start_mode: >-
+                    {% if grid > 0 %}discharge
+                    {% elif grid < 0 %}charge
+                    {% else %}idle
+                    {% endif %}
+              - service: input_select.select_option
+                target:
+                  entity_id: input_select.dao_nom_active_mode
+                data:
+                  option: "{{ start_mode }}"
+              - service: logbook.log
+                data:
+                  name: "DAO NoM"
+                  message: >-
+                    Balance ON — startmode: {{ start_mode }} (grid={{ grid | round(0) }}W).
+                  entity_id: input_boolean.dao_balance_switch
+          - conditions:
+              - condition: state
+                entity_id: input_boolean.dao_balance_switch
+                state: "off"
+            sequence:
+              - service: timer.cancel
+                target:
+                  entity_id:
+                    - timer.dao_nom_import_arm
+                    - timer.dao_nom_export_arm
+              - service: input_select.select_option
+                target:
+                  entity_id: input_select.dao_nom_active_mode
+                data:
+                  option: idle
+              - service: logbook.log
+                data:
+                  name: "DAO NoM"
+                  message: "Balance OFF — pass-through actief."
+                  entity_id: input_boolean.dao_balance_switch
+
+  # ==========================================================================
+  # DAILY HEALTH CHECK — elke avond 20:00 valideert hele DAO-stack
+  # Stuurt notificatie als iets mis is (stuck setpoint, SoC te laag, etc.)
+  # ==========================================================================
+  - id: dao_daily_health_check
+    alias: "DAO Daily Health Check (20:00)"
+    description: >-
+      Dagelijkse validatie van de DAO + Zendure + bang-bang stack.
+      Detecteert stuck setpoints, SoC onder minimum, stale DAO updates,
+      mode mismatches. Stuurt persistent_notification bij falen.
+    mode: single
+    trigger:
+      - platform: time
+        at: "20:00:00"
+    action:
+      - variables:
+          age: "{{ states('sensor.dao_last_update_age') | float(999) }}"
+          feedin: "{{ states('input_number.dao_set_power_feedin') | float(0) }}"
+          soc: "{{ states('sensor.zendure_total_state_of_charge') | float(0) }}"
+          dao_mode: "{{ states('input_select.dao_set_operation_mode') }}"
+          zen_mode: "{{ states('input_select.zendure_operation_mode') }}"
+          p1: "{{ states('sensor.homewizard_p1_power') }}"
+          issues: >-
+            {%- set i = [] -%}
+            {%- if age > 30 -%}{%- set i = i + ['DAO stale (' ~ age ~ ' min)'] -%}{%- endif -%}
+            {%- if feedin == -3000 -%}{%- set i = i + ['Setpoint stuck op -3000W'] -%}{%- endif -%}
+            {%- if soc < 15 -%}{%- set i = i + ['SoC ' ~ soc ~ '% onder minimum'] -%}{%- endif -%}
+            {%- if dao_mode != 'Aan' -%}{%- set i = i + ['DAO mode=' ~ dao_mode] -%}{%- endif -%}
+            {%- if dao_mode == 'Aan' and zen_mode != 'Manual' -%}{%- set i = i + ['Zendure mode=' ~ zen_mode ~ ' (verwacht Manual)'] -%}{%- endif -%}
+            {%- if p1 in ['unknown','unavailable','none'] -%}{%- set i = i + ['P1 meter niet beschikbaar'] -%}{%- endif -%}
+            {{ i | join(' | ') }}
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ issues | length > 0 }}"
+            sequence:
+              - service: persistent_notification.create
+                data:
+                  notification_id: dao_health_check
+                  title: "⚠️ DAO Health Check — issues gedetecteerd"
+                  message: >-
+                    {{ issues }}
+
+                    Setpoint: {{ feedin }}W | SoC: {{ soc }}% | DAO age: {{ age }} min
+                    Controleer DAO addon logs en package_dao_zendure.yaml.
+              - service: logbook.log
+                data:
+                  name: "DAO Health Check"
+                  message: "FAIL: {{ issues }}"
+                  entity_id: input_select.dao_set_operation_mode
+        default:
+          - service: persistent_notification.dismiss
+            data:
+              notification_id: dao_health_check
+          - service: logbook.log
+            data:
+              name: "DAO Health Check"
+              message: "OK — alle checks slagen (setpoint={{ feedin }}W, SoC={{ soc }}%, age={{ age }} min)"
+              entity_id: input_select.dao_set_operation_mode
