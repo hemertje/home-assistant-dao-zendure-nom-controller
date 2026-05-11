@@ -797,7 +797,7 @@ automation:
             {%- set i = [] -%}
             {%- if age > 30 -%}{%- set i = i + ['DAO stale (' ~ age ~ ' min)'] -%}{%- endif -%}
             {%- if feedin == -3000 -%}{%- set i = i + ['Setpoint stuck op -3000W'] -%}{%- endif -%}
-            {%- if soc < 15 -%}{%- set i = i + ['SoC ' ~ soc ~ '% onder minimum'] -%}{%- endif -%}
+            {%- if soc < 11 -%}{%- set i = i + ['SoC ' ~ soc ~ '% onder minimum (hw cutoff=10%)'] -%}{%- endif -%}
             {%- if dao_mode != 'Aan' -%}{%- set i = i + ['DAO mode=' ~ dao_mode] -%}{%- endif -%}
             {%- if dao_mode == 'Aan' and zen_mode != 'Manual' -%}{%- set i = i + ['Zendure mode=' ~ zen_mode ~ ' (verwacht Manual)'] -%}{%- endif -%}
             {%- if p1 in ['unknown','unavailable','none'] -%}{%- set i = i + ['P1 meter niet beschikbaar'] -%}{%- endif -%}
